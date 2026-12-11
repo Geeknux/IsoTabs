@@ -3,17 +3,9 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { createIdentity, identityFromSeed } = require('./identity');
+const { protect, token } = require('./protect');
 
 const SEARCH_URL = 'https://www.google.com/search?q=';
-
-// WebRTC must never bypass a tab's proxy: without this, a page's
-// RTCPeerConnection still gathers the machine's real public IP via STUN even
-// when all HTTP goes through the tab's proxy (the classic "WebRTC leak").
-// Relay-only candidate gathering keeps each tab's IP story consistent, and
-// spoof.js presents the proxy's exit IP (fetched below) as the tab's public
-// candidate so WebRTC and HTTP report the same address. Trade-off: direct
-// P2P connections need a TURN server, like any VPN browser.
-app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 
 const COLORS = [
   ['Blue', '#8ab4f8'],
@@ -36,7 +28,7 @@ let uiReady = false;
 let renameOnLoad = null;
 let chromeHeight = 80;
 let activeId = null;
-/** @type {{id:string,name:string,color:string,url:string,title:string,favicon:string|null,loading:boolean,view:WebContentsView|null,identity:object,proxy:string,publicIp:string|null}}[]} */
+/** @type {{id:string,name:string,color:string,url:string,title:string,favicon:string|null,loading:boolean,view:WebContentsView|null,identity:object,proxy:string,publicIp:string|null,session:Electron.Session|null}}[]} */
 let tabs = [];
 
 // Every tab lives in its own persistent partition: separate cookies, localStorage,
@@ -92,6 +84,7 @@ function loadStore() {
       identity: Number.isInteger(t.seed) ? identityFromSeed(t.seed) : createIdentity(),
       proxy: typeof t.proxy === 'string' ? t.proxy : '',
       publicIp: null, // re-fetched from the proxy when the tab loads
+      session: null,
     }));
     activeId = data.activeId;
   } catch {
@@ -261,6 +254,7 @@ function newTab({ rename = true } = {}) {
     identity: createIdentity(),
     proxy: '',
     publicIp: null,
+    session: null,
   };
   tabs.push(tab);
   activate(tab.id);
@@ -277,6 +271,10 @@ function requestRename(id) {
 
 function ensureView(tab, url = tab.url) {
   if (tab.view) return tab.view;
+  // Before the view exists: a session's user agent only reaches WebContents created later,
+  // and web-contents-created (below) recognizes the tab by its session.
+  tab.session = session.fromPartition(partitionOf(tab.id));
+  configureSession(tab.session, tab.identity, tab.proxy);
   tab.view = new WebContentsView({
     webPreferences: {
       partition: partitionOf(tab.id),
@@ -287,10 +285,12 @@ function ensureView(tab, url = tab.url) {
       contextIsolation: false,
       sandbox: true,
       nodeIntegration: false,
+      // Run the preload in iframes too (this does not give them Node): an unpatched
+      // frame would show the page the real machine.
+      nodeIntegrationInSubFrames: true,
     },
   });
   tab.view.setBackgroundColor('#ffffff');
-  configureSession(tab.view.webContents.session, tab.identity, tab.proxy);
   wireTab(tab);
   const wc = tab.view.webContents;
   restoreSessionCookies(tab.id).finally(async () => {
@@ -308,6 +308,14 @@ function ensureView(tab, url = tab.url) {
   });
   return tab.view;
 }
+
+// Everything that belongs to a tab's session (its view, popups, popups of popups) gets the
+// tab's protection, as early as it exists.
+app.on('web-contents-created', (_e, wc) => {
+  if (wc.getType() !== 'window') return; // a tab's DevTools share its session too
+  const tab = tabs.find((t) => t.session && t.session === wc.session);
+  if (tab) protect(wc, tab.identity);
+});
 
 function showView(tab) {
   win.contentView.addChildView(tab.view);
@@ -499,14 +507,41 @@ function configureSession(ses, identity, proxy) {
 
   // Client Hints headers must agree with the fake UA, or the mismatch between
   // sec-ch-ua / sec-ch-ua-platform and navigator.userAgent flags the browser.
+  const brandList = (list) => list.map((b) => `"${b.brand}";v="${b.version}"`).join(', ');
+  const basicHints = {
+    'sec-ch-ua': brandList(identity.brands),
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': identity.chPlatform,
+  };
+  // Chromium adds these only for sites that asked (Accept-CH), with the real machine's values.
+  const requestedHints = {
+    'sec-ch-ua-platform-version': `"${identity.platformVersion}"`,
+    'sec-ch-ua-arch': `"${identity.architecture}"`,
+    'sec-ch-ua-bitness': `"${identity.bitness}"`,
+    'sec-ch-ua-full-version': `"${identity.chrome}"`,
+    'sec-ch-ua-full-version-list': brandList(identity.fullVersionList),
+    'sec-ch-ua-model': '""',
+    'sec-ch-ua-wow64': '?0',
+    'device-memory': String(identity.deviceMemory),
+    'sec-ch-device-memory': String(identity.deviceMemory),
+    dpr: String(identity.screen.dpr),
+    'sec-ch-dpr': String(identity.screen.dpr),
+  };
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
     const headers = details.requestHeaders;
-    headers['sec-ch-ua'] = identity.brands.map((b) => `"${b.brand}";v="${b.version}"`).join(', ');
-    headers['sec-ch-ua-mobile'] = '?0';
-    headers['sec-ch-ua-platform'] = identity.chPlatform;
+    headers['User-Agent'] = identity.ua; // the session's own setting misses popups and frames
+    for (const name of Object.keys(headers)) {
+      const value = requestedHints[name.toLowerCase()];
+      if (value !== undefined) headers[name] = value;
+    }
+    // Chrome sends hints to secure origins only.
+    if (/^(https:|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(details.url)) Object.assign(headers, basicHints);
     callback({ requestHeaders: headers });
   });
 
+  // Without a check handler Electron treats every permission as already granted and never
+  // asks the request handler below, so pages could list the installed fonts.
+  ses.setPermissionCheckHandler((_wc, permission) => permission !== 'local-fonts');
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
     // local-fonts reads the real installed fonts — never grant it.
     if (permission === 'local-fonts') return callback(false);
@@ -594,6 +629,7 @@ function wireTab(tab) {
             contextIsolation: false,
             sandbox: true,
             nodeIntegration: false,
+            nodeIntegrationInSubFrames: true,
           },
         },
       };
@@ -860,14 +896,12 @@ on('nav:focus-page', () => withActive((wc) => wc.focus()));
 
 // The spoof preload (contextIsolation off, so it runs inside the page world)
 // asks for its tab's fake identity synchronously before any page script runs.
-// The tab is identified by the session partition of the sender.
+// The tab is identified by the sender's session, which popups and iframes share.
 ipcMain.on('spoof-config', (event) => {
-  const partition = event.sender.session?.partition || '';
-  const id = partition.startsWith('persist:tab-') ? partition.slice('persist:tab-'.length) : null;
-  const tab = id ? getTab(id) : null;
+  const tab = tabs.find((t) => t.session && t.session === event.sender.session);
   // webrtcIp: the proxy's exit IP (null without a proxy) — the spoof layer
   // presents it as the tab's public WebRTC candidate.
-  event.returnValue = tab ? { ...tab.identity, webrtcIp: tab.publicIp } : null;
+  event.returnValue = tab ? { ...tab.identity, webrtcIp: tab.publicIp, token } : null;
 });
 
 // ---------- shutdown ----------

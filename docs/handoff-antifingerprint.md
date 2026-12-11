@@ -1,5 +1,8 @@
 # Handoff: Anti-Fingerprinting Work on IsoTabs
 
+> **Outdated.** This describes 1.1.1, where the spoofing turned out not to run at all in the real app.
+> It was reworked in 1.1.2: see [HANDOVER.md](../HANDOVER.md). Kept for the original design ideas.
+
 Status document for continuing this work with another model/session.
 Updated 2026-11-10 (previous version 2026-11-08). Paths relative to the repo
 root (`D:\projects\IsoTabs`).

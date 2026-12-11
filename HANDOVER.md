@@ -11,40 +11,43 @@ tokens or browsing data in this file.**
 
 1. The owner speaks Persian. **Reply in Persian**; code, commits and docs in this repo are in English.
 2. Read this file, then [README.md](README.md). Read
-   [docs/handoff-antifingerprint.md](docs/handoff-antifingerprint.md) for how the spoofing was *designed*, but
-   **do not trust its "ALL DONE, tested"**: see the next section. Its "Repo state" section is outdated too.
+   [docs/handoff-antifingerprint.md](docs/handoff-antifingerprint.md) only for the original design ideas: it describes
+   1.1.1 and much of it is no longer true.
 3. Run `git fetch && git status` first. The state below is from the date above.
 
-## Critical: anti-fingerprinting does not work in 1.1.1
+## Anti-fingerprinting: fixed in 1.1.2
 
-Found 2026-12-11 by running the real app (Windows, Electron 45.0.0) on a throwaway profile. **Not fixed yet.**
-Earlier tests missed it because their harnesses stubbed the `spoof-config` IPC handler instead of running the app.
+In 1.1.0 and 1.1.1 it did not work at all in the real app: `spoof.js` crashed in every tab, WebRTC showed the real IPs even
+behind a proxy, and any page could list the installed fonts. Earlier tests missed it because they stubbed the IPC handler
+instead of running the app. **Never stub anything when testing this; run `npm test`.**
 
-A tab whose identity claimed macOS / Asia/Dubai showed the test page the host's real OS, GPU, time zone, languages,
-screen and CPU count. Three separate causes:
+`npm test` ([test/real-app.js](test/real-app.js)) starts the real app on a throwaway profile, with a Windows, a macOS, a
+Linux and a proxied tab, and compares what a page reads (top page, iframes, popups, workers, request headers, WebRTC) with
+the identity the tab claims. It opens windows for about a minute; `-v` also prints what each page saw. All checks passed on Windows on 2026-12-11; it has not run on Linux yet.
 
-| # | What happens | Cause | Suggested fix (not tried) |
-|---|---|---|---|
-| 1 | No JS spoofing at all: `spoof.js` throws on line 8 in every tab | The `spoof-config` handler in `src/main.js` reads `event.sender.session.partition`. Electron has no `Session.partition`, so it always answers `null` | Find the tab by session object: `tabs.find((t) => t.view?.webContents.session === event.sender.session)`. That should cover popups too |
-| 2 | The User-Agent header stays the host's while `sec-ch-ua-platform` is the fake one. The contradiction makes a tab *easier* to flag | `configureSession` calls `ses.setUserAgent` after the `WebContentsView` exists; it does not affect existing WebContents | Configure `session.fromPartition(...)` before creating the view, or also call `wc.setUserAgent` |
-| 3 | **WebRTC leaks the real IPs**: LAN addresses and the public IPv6, as plain host candidates | The `force-webrtc-ip-handling-policy` command-line switch has no effect here | `wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')` on every tab and popup |
+How it works now:
 
-- Number 3 was tested without a proxy. Nothing suggests a proxied tab is safer, so **assume a proxy does not hide the
-  real IP** until this is fixed.
-- The README's claims about fingerprints and WebRTC are therefore false today.
-- 1.1.x was never released, so only people running from source are affected.
-- `spoof.js` has never run inside the real app. Expect more bugs to surface once cause 1 is fixed.
+- `src/protect.js` attaches Electron's debugger (CDP) to every tab and popup. It sets the time zone and locale natively, and
+  injects `spoof.js` into workers and empty iframes, which no preload reaches. It also sets the WebRTC policy.
+- CDP commands sent before the first load are not answered until it starts. Queue them, never await them before `loadURL`.
+- Workers and cross-site frames start paused and **must** be resumed (`runIfWaitingForDebugger`) or they hang forever.
+- Electron has no `Session.partition`. A tab is found by its session object, `tab.session`.
+- `session.setUserAgent` only reaches WebContents created later, and misses popups and cross-site frames even then. So the
+  header is also set in `onBeforeSendHeaders`, and `navigator.userAgent` in `spoof.js`.
 
-**How to verify a fix (run the real app, no stubs):** make a temp folder with a `tabs.json` holding one tab,
-`{"activeId":"probe","tabs":[{"id":"probe","name":"probe","color":"#8ab4f8","url":"http://127.0.0.1:<port>/","seed":2,"proxy":""}]}`.
-Serve a local page there that POSTs back `navigator.*`, `screen`, the `Intl` time zone, the WebGL renderer and
-`RTCPeerConnection` candidates, and log the request headers. Start `electron . --user-data-dir=<temp folder>` and compare
-with `identityFromSeed(2)` from `src/identity.js` (seed 2 is a macOS identity). Test popups and a proxied tab as well.
+Known gaps:
+
+- **Installed fonts still show to pages that measure DOM text.** Canvas, `fonts.check` and `queryLocalFonts` are covered.
+- Shared workers are not covered: they show the real platform, core count and full Chrome version.
+- WebGL limits and extensions are the real GPU's; only its name is faked. Pages can also find `contextIsolation: false`
+  traces if they look hard enough.
+- Canvas noise is detectable: reading back a solid color gives slightly wrong values.
+- Sites show up in the tab's claimed language, and a tab's languages and time zone do not match its proxy's country.
 
 ## What the project is
 
 An Electron 45 (Chromium 156) browser. Every tab is an isolated, persistent browser with its own name, color, cookies,
-storage, proxy and (intended) fake fingerprint. Plain JS, no bundler, no runtime dependencies.
+storage, proxy and fake fingerprint. Plain JS, no bundler, no runtime dependencies.
 
 - Repo: https://github.com/Geeknux/IsoTabs (public). Work goes straight to `main`; there are no other branches.
 - On the old machine the same repo was checked out as `HeadlessBrowser` and as `IsoTabs`. Both were clean and fully pushed.
@@ -60,6 +63,7 @@ What the owner asked for:
 | `src/main.js` | Main process: tabs, sessions, proxy, menus, permissions, persistence, IPC |
 | `src/identity.js` | `identityFromSeed(seed)`: deterministic fake identity (OS, UA, screen, GPU, fonts, time zone) |
 | `src/spoof.js` | Preload for page tabs: patches the fingerprintable APIs. Runs with `contextIsolation: false` |
+| `src/protect.js` | What page JavaScript cannot fake: time zone, locale, WebRTC policy, workers |
 | `src/preload.js` | Bridge for the browser's own UI (`window.browser`), with `contextIsolation: true` |
 | `src/renderer/` | UI: tab strip, address bar, blank page, proxy prompt |
 
@@ -68,14 +72,14 @@ proxy), `Partitions/tab-<id>` and `SessionCookies/` (encrypted by the OS keystor
 
 ## State on 2026-12-11
 
-- `package.json` is at 1.1.1. Everything is committed and pushed.
+- `package.json` is at 1.1.2. Everything is committed and pushed.
 - The public release is still **v1.0.0**. v1.0.1 is an unpublished draft holding only a checksum file: the owner
   **cancelled that upload** on 2026-11-01. Do not publish a release unless asked.
 - Uploading the ~235 MB of builds failed repeatedly on the owner's connection. Building and releasing with GitHub Actions
   was suggested and not answered.
 - There is no LICENSE file. This was raised; the owner has not decided.
-- There are **no automated tests in the repo**. The old end-to-end test (17 checks) and the spoof probes were throwaway
-  scripts and are gone.
+- `npm test` covers the fake identity only. The old end-to-end test of the browser itself (17 checks: tabs, cookies,
+  renaming, restart) was a throwaway script and is gone.
 
 ## Moving to Linux
 
@@ -110,12 +114,11 @@ could, which Windows had no good answer for, so it is worth doing here.
 
 ## Next steps, in order
 
-1. Fix the three causes above and verify in the real app. Bump the version.
-2. Keep that check in the repo as a real test, so it cannot regress unnoticed.
-3. Test 1.1.x on Linux: window controls, sandbox badge, keyring and session cookies, Wayland and X11.
-4. Hide the real fonts with fontconfig.
-5. Make a tab's time zone and languages match its proxy's country.
-6. Ask the owner about a release, GitHub Actions and a license.
+1. Run `npm test` on Linux, then try the app by hand: window controls, sandbox badge, keyring and session cookies, Wayland
+   and X11.
+2. Hide the real fonts with fontconfig.
+3. Make a tab's time zone and languages match its proxy's country.
+4. Ask the owner about a release, GitHub Actions and a license.
 
 ## Decisions and traps
 

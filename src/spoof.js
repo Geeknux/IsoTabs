@@ -1,11 +1,17 @@
-// Runs in every tab BEFORE page scripts (injected as a preload with
-// contextIsolation disabled so it can patch the real `window` the page sees).
-// The identity arrives over synchronous IPC so it is available before the
-// first line of page code executes. This file never runs in the browser UI.
+// Runs in every page and iframe of a tab BEFORE the page's own scripts (a preload with
+// contextIsolation disabled, so it patches the real `window` the page sees). protect.js
+// also evaluates this file where preloads do not run, with a stand-in `require`: in workers
+// (everything that only exists in windows comes after an early return below) and in empty
+// iframes. It never runs in the browser UI. Time zone and locale are faked by protect.js.
 const { ipcRenderer } = require('electron');
 
 const identity = ipcRenderer.sendSync('spoof-config');
 if (!identity) throw new Error('spoof: no identity for this tab');
+
+// Already patched? Only our own Function.prototype.toString answers to the secret token.
+try {
+  if (Function.prototype.toString.call(identity.token) === identity.token) return;
+} catch {}
 
 // ---------------------------------------------------------------------------
 // Native disguise. Every function this file replaces would otherwise show its
@@ -17,6 +23,8 @@ if (!identity) throw new Error('spoof: no identity for this tab');
 const nativeSource = new WeakMap();
 const origFnToString = Function.prototype.toString;
 const patchedToString = function toString() {
+  'use strict';
+  if (this === identity.token) return identity.token;
   const fake = nativeSource.get(this);
   return fake !== undefined ? fake : origFnToString.call(this);
 };
@@ -74,18 +82,15 @@ const defineProto = (proto, instance, prop, value) => {
 const nav = navigator;
 const navProto = Object.getPrototypeOf(navigator); // Navigator.prototype
 
-// The real UA leaks "Electron/45" — replace it so navigator.userAgent itself
-// carries only the fake Chrome identity.
+// Set here as well as on the session, which leaves popups and cross-site frames out.
 defineProto(navProto, nav, 'userAgent', identity.ua);
+defineProto(navProto, nav, 'appVersion', identity.ua.slice('Mozilla/'.length));
 defineProto(navProto, nav, 'language', identity.languages[0]);
+// A FrozenArray attribute: the same frozen array on every access.
+defineProto(navProto, nav, 'languages', Object.freeze([...identity.languages]));
 defineProto(navProto, nav, 'platform', identity.platform);
 defineProto(navProto, nav, 'hardwareConcurrency', identity.hardwareConcurrency);
 defineProto(navProto, nav, 'deviceMemory', identity.deviceMemory);
-defineProto(navProto, nav, 'webdriver', false);
-// languages/brands are FrozenArray attributes: a fresh frozen array per access.
-if (!defineGetter(navProto, 'languages', () => Object.freeze([...identity.languages]))) {
-  define(nav, 'languages', Object.freeze([...identity.languages]));
-}
 
 if (nav.userAgentData) {
   const uad = nav.userAgentData;
@@ -94,20 +99,17 @@ if (nav.userAgentData) {
   try {
     defineProto(uadProto, uad, 'mobile', false);
     defineProto(uadProto, uad, 'platform', identity.uadPlatform);
+    // A FrozenArray attribute: a fresh frozen array per access.
     if (!defineGetter(uadProto, 'brands', () => Object.freeze([...brands]))) {
       define(uad, 'brands', Object.freeze([...brands]));
     }
-    const fullVersionList = [
-      { brand: 'Chromium', version: identity.chrome },
-      { brand: 'Google Chrome', version: identity.chrome },
-      { brand: 'Not?A_Brand', version: '248.3622.71' },
-    ];
     const getHighEntropyValues = disguise(async (hints) => {
       const out = {
         architecture: identity.architecture,
         bitness: identity.bitness,
         brands: [...brands],
-        fullVersionList,
+        fullVersionList: identity.fullVersionList.map((b) => ({ ...b })),
+        formFactors: ['Desktop'],
         mobile: false,
         model: '',
         platform: identity.uadPlatform,
@@ -115,13 +117,174 @@ if (nav.userAgentData) {
         uaFullVersion: identity.chrome,
         wow64: false,
       };
-      const want = new Set(hints);
+      // The low-entropy values always come along, asked for or not.
+      const want = new Set(['brands', 'mobile', 'platform', ...hints]);
       return Object.fromEntries(Object.entries(out).filter(([k]) => want.has(k)));
     }, 'getHighEntropyValues');
     try { uadProto.getHighEntropyValues = getHighEntropyValues; } catch {}
     if (uad.getHighEntropyValues !== getHighEntropyValues) uad.getHighEntropyValues = getHighEntropyValues;
   } catch {}
 }
+
+// ---------------------------------------------------------------------------
+// Canvas — deterministic seeded noise on every pixel read. The drawing itself is
+// never modified, so repeated reads agree (fingerprinters check exactly this).
+// ---------------------------------------------------------------------------
+const CANVAS_AMPLITUDE = 0.006;
+
+// sx/sy: where these pixels sit on the canvas, so any read of a pixel gives the same value.
+function noisify(data, w, sx = 0, sy = 0) {
+  if (!(data instanceof Uint8ClampedArray)) return; // float pixel formats
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) continue; // transparent pixels have no color to alter
+    const px = sx + ((i / 4) % w), py = sy + (i / 4 / w | 0);
+    for (let c = 0; c < 3; c++) {
+      const n = hashNoise(px, py, c, identity.noise.canvas);
+      data[i + c] = Math.max(0, Math.min(255, data[i + c] + n * 255 * CANVAS_AMPLITUDE));
+    }
+  }
+}
+
+const contexts2d = [globalThis.CanvasRenderingContext2D, globalThis.OffscreenCanvasRenderingContext2D].filter(Boolean);
+const rawContext2d = new Map(); // prototype -> the original methods noisedCopy needs
+for (const { prototype } of contexts2d) {
+  const { getImageData, drawImage, putImageData } = prototype;
+  rawContext2d.set(prototype, { getImageData, drawImage, putImageData });
+  prototype.getImageData = disguise(function (...args) {
+    const image = getImageData.apply(this, args);
+    noisify(image.data, image.width, args[0] | 0, args[1] | 0);
+    return image;
+  }, 'getImageData');
+}
+
+// A noised copy of any canvas (2d or WebGL), painted on `scratch`. Reading through a copy
+// never touches the page's canvas, not even to create a context on it.
+function noisedCopy(canvas, scratch) {
+  if (!canvas.width || !canvas.height) return canvas;
+  try {
+    scratch.width = canvas.width;
+    scratch.height = canvas.height;
+    const ctx = scratch.getContext('2d');
+    const raw = rawContext2d.get(Object.getPrototypeOf(ctx));
+    raw.drawImage.call(ctx, canvas, 0, 0);
+    const image = raw.getImageData.call(ctx, 0, 0, canvas.width, canvas.height);
+    noisify(image.data, image.width);
+    raw.putImageData.call(ctx, image, 0, 0);
+    return scratch;
+  } catch {
+    return canvas; // cross-origin content: the real call throws the error the page expects
+  }
+}
+
+// transferToImageBitmap is left alone: a bitmap must be drawn on a canvas to be read.
+if (typeof OffscreenCanvas !== 'undefined') {
+  const { convertToBlob } = OffscreenCanvas.prototype;
+  OffscreenCanvas.prototype.convertToBlob = disguise(function (...args) {
+    return convertToBlob.apply(noisedCopy(this, new OffscreenCanvas(1, 1)), args);
+  }, 'convertToBlob');
+}
+
+// ---------------------------------------------------------------------------
+// WebGL — fake vendor/renderer + tiny noise on readback.
+// ---------------------------------------------------------------------------
+for (const C of [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext].filter(Boolean)) {
+  const { getParameter, readPixels } = C.prototype;
+  C.prototype.getParameter = disguise(function (param) {
+    const real = getParameter.call(this, param);
+    // UNMASKED_VENDOR_WEBGL / UNMASKED_RENDERER_WEBGL; null until the page enables the extension.
+    if (real && param === 0x9245) return identity.gpu.vendor;
+    if (real && param === 0x9246) return identity.gpu.renderer;
+    return real;
+  }, 'getParameter');
+  C.prototype.readPixels = disguise(function (...args) {
+    readPixels.apply(this, args);
+    const [x, y, w, h, format, , pixels, start = 0] = args;
+    // Small reads are apps asking "which object is under the mouse"; noise would break them.
+    if (format !== 0x1908 || w * h < 256 || !(pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray)) return;
+    const end = Math.min(pixels.length, start + w * h * 4);
+    for (let i = start; i < end; i += 4) {
+      const at = (i - start) / 4;
+      for (let c = 0; c < 3; c++) {
+        const n = hashNoise(x + (at % w), y + (at / w | 0), c, identity.noise.webgl);
+        pixels[i + c] = Math.max(0, Math.min(255, Math.round(pixels[i + c] + n * 255 * 0.004)));
+      }
+    }
+  }, 'readPixels');
+}
+
+// ---------------------------------------------------------------------------
+// Fonts — a canvas only ever sees the claimed OS's fonts and web fonts the page loaded
+// itself. Any other family is dropped from the list, exactly as if it were not installed.
+// (Measuring DOM text still reveals installed fonts: that is layout, out of JavaScript's reach.)
+// ---------------------------------------------------------------------------
+const claimedFonts = new Set(identity.fonts.map((f) => f.toLowerCase()));
+const GENERIC_FONT =
+  /^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace|ui-rounded|math|emoji|inherit|initial|unset)$/;
+const familyName = (f) => f.trim().replace(/^["']|["']$/g, '').toLowerCase();
+const splitFamilies = (list) => list.match(/"[^"]*"|'[^']*'|[^,]+/g)?.map((f) => f.trim()).filter(Boolean) ?? [];
+const isClaimedFont = (f) => GENERIC_FONT.test(familyName(f)) || claimedFonts.has(familyName(f));
+const pageFonts = globalThis.document?.fonts ?? globalThis.fonts; // workers have self.fonts
+function webFonts() {
+  const names = new Set();
+  try {
+    pageFonts.forEach((face) => names.add(familyName(face.family)));
+  } catch {}
+  return names;
+}
+// A canvas's `font` reads back normalized, with the size always in px: "bold 12px Foo, serif".
+function hideFonts(font) {
+  const m = /^(.*?[\d.]+px(?:\/\S+)?) (.+)$/.exec(font);
+  if (!m) return font;
+  const families = splitFamilies(m[2]);
+  if (families.every(isClaimedFont)) return font;
+  const loaded = webFonts();
+  const kept = families.filter((f) => isClaimedFont(f) || loaded.has(familyName(f)));
+  return `${m[1]} ${kept.join(', ') || 'serif'}`;
+}
+for (const { prototype } of contexts2d) {
+  const font = Object.getOwnPropertyDescriptor(prototype, 'font');
+  Object.defineProperty(prototype, 'font', {
+    ...font,
+    set: disguise(function (value) {
+      font.set.call(this, value);
+      const current = font.get.call(this);
+      const safe = hideFonts(current);
+      if (safe !== current) font.set.call(this, safe);
+    }, 'font', 'set'),
+  });
+}
+
+// fonts.check — answer from the claim, not the host. Web fonts get their real load state.
+if (pageFonts?.check) {
+  const proto = Object.getPrototypeOf(pageFonts);
+  const check = pageFonts.check;
+  const patched = disguise(function (font, ...rest) {
+    const real = check.call(this, font, ...rest); // also throws on invalid input
+    const m = /^(.*?[\d.]+(?:px|pt|pc|in|cm|mm|q|r?em|ex|ch|v[wh]|%)(?:\s*\/\s*\S+)?\s+)(.+)$/i.exec(String(font));
+    if (!m) return real;
+    const families = splitFamilies(m[2]);
+    const loaded = webFonts();
+    const own = families.filter((f) => loaded.has(familyName(f)));
+    if (own.length) return check.call(this, m[1] + own.join(', '), ...rest);
+    return families.some(isClaimedFont);
+  }, 'check');
+  for (let o = proto; o; o = Object.getPrototypeOf(o)) {
+    if (Object.hasOwn(o, 'check')) o.check = patched;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Everything below only exists in windows.
+// ---------------------------------------------------------------------------
+if (typeof window === 'undefined') return;
+
+const { toDataURL, toBlob } = HTMLCanvasElement.prototype;
+HTMLCanvasElement.prototype.toDataURL = disguise(function (...args) {
+  return toDataURL.apply(noisedCopy(this, document.createElement('canvas')), args);
+}, 'toDataURL');
+HTMLCanvasElement.prototype.toBlob = disguise(function (...args) {
+  return toBlob.apply(noisedCopy(this, document.createElement('canvas')), args);
+}, 'toBlob');
 
 // navigator.plugins / mimeTypes — exactly what a real Chrome reports.
 const pluginData = [
@@ -152,6 +315,9 @@ try {
   Object.setPrototypeOf(pluginObjs, Object.getPrototypeOf(navigator.plugins));
   Object.setPrototypeOf(mimes, Object.getPrototypeOf(navigator.mimeTypes));
 } catch {}
+pluginObjs.item = disguise((i) => pluginObjs[i >>> 0] ?? null, 'item');
+pluginObjs.refresh = disguise(() => {}, 'refresh');
+mimes.item = disguise((i) => mimes[i >>> 0] ?? null, 'item');
 pluginObjs.namedItem = disguise((name) => {
   for (const p of pluginObjs) if (p.name === name) return p;
   return null;
@@ -162,12 +328,12 @@ defineProto(navProto, nav, 'mimeTypes', mimes);
 
 // navigator.battery — a sane, stable mid-charge laptop battery.
 if (nav.getBattery) {
-  const battery = {
+  // A real EventTarget, so pages can add listeners, that answers instanceof BatteryManager.
+  const battery = new EventTarget();
+  for (const [prop, value] of Object.entries({
     charging: true, chargingTime: 0, dischargingTime: Infinity, level: 0.87,
     onchargingchange: null, onchargingtimechange: null, ondischargingtimechange: null, onlevelchange: null,
-  };
-  // Answer instanceof BatteryManager checks; the inherited EventTarget
-  // methods come along natively.
+  })) Object.defineProperty(battery, prop, { value, writable: true });
   try {
     if (typeof BatteryManager !== 'undefined') Object.setPrototypeOf(battery, BatteryManager.prototype);
   } catch {}
@@ -225,17 +391,22 @@ if (!window.chrome.app) {
     getDetails() { return null; }, getIsInstalled() { return false; },
   };
 }
-window.chrome.runtime = window.chrome.runtime || {};
 
 // ---------------------------------------------------------------------------
-// permissions.query fallback
+// Permissions. Electron reports everything as already granted, which no real Chrome does.
+// Say "not asked yet" instead; actually using one still goes through main's dialog.
 // ---------------------------------------------------------------------------
+const UNASKED = new Set(['geolocation', 'notifications', 'camera', 'microphone', 'clipboard-read', 'midi', 'persistent-storage', 'idle-detection', 'local-fonts', 'window-management']);
+if (window.Notification) define(Notification, 'permission', 'default');
 if (navigator.permissions && navigator.permissions.query) {
   const perms = navigator.permissions;
   const permProto = Object.getPrototypeOf(perms);
   const origQuery = perms.query.bind(perms);
   const query = disguise((desc) =>
-    origQuery(desc).catch(() => ({
+    origQuery(desc).then((status) => {
+      if (UNASKED.has(desc?.name)) Object.defineProperty(status, 'state', { value: 'prompt' });
+      return status;
+    }).catch(() => ({
       state: 'denied', onchange: null,
       addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; },
     })), 'query');
@@ -306,185 +477,12 @@ if (identity.screen.dpr !== realDpr) {
 }
 
 // ---------------------------------------------------------------------------
-// Date / Intl — timezone of the fake profile.
-// ---------------------------------------------------------------------------
-const realOffset = new Date().getTimezoneOffset();
-if (realOffset !== identity.timezoneOffset) {
-  const shiftMs = (realOffset - identity.timezoneOffset) * 60000;
-  const RealDate = Date;
-  function PatchedDate(...args) {
-    if (!(this instanceof PatchedDate)) return RealDate(...args).toString();
-    if (args.length === 0) return new RealDate(RealDate.now() + shiftMs);
-    return new RealDate(...args);
-  }
-  PatchedDate.prototype = RealDate.prototype;
-  PatchedDate.parse = RealDate.parse;
-  PatchedDate.UTC = RealDate.UTC;
-  PatchedDate.now = disguise(() => RealDate.now() + shiftMs, 'now');
-  disguise(PatchedDate, 'Date');
-  window.Date = PatchedDate;
-  // Rely on the shifted clock: any date the page reads reports the fake zone.
-  RealDate.prototype.getTimezoneOffset = disguise(function () {
-    return identity.timezoneOffset;
-  }, 'getTimezoneOffset');
-}
-
-// Intl: report the fake timezone in resolvedOptions.
-try {
-  const origDTF = Intl.DateTimeFormat;
-  const shimDTF = function (...args) {
-    const opts = args[1] || {};
-    opts.timeZone = opts.timeZone || identity.timezone;
-    return new origDTF(...[args[0], opts]);
-  };
-  shimDTF.prototype = origDTF.prototype;
-  shimDTF.supportedLocalesOf = origDTF.supportedLocalesOf;
-  disguise(shimDTF, 'DateTimeFormat');
-  Intl.DateTimeFormat = shimDTF;
-  const origResolved = origDTF.prototype.resolvedOptions;
-  origDTF.prototype.resolvedOptions = disguise(function () {
-    const o = origResolved.call(this);
-    o.timeZone = identity.timezone;
-    return o;
-  }, 'resolvedOptions');
-} catch {}
-
-// ---------------------------------------------------------------------------
-// Canvas — deterministic seeded noise on every pixel read.
-// ---------------------------------------------------------------------------
-const CANVAS_AMPLITUDE = 0.006;
-const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
-
-function noisify(data, w, h) {
-  for (let i = 0; i < data.length; i += 4) {
-    const px = (i / 4) % w, py = (i / 4 / w | 0);
-    for (let c = 0; c < 3; c++) {
-      const n = hashNoise(px, py, c, identity.noise.canvas);
-      data[i + c] = Math.max(0, Math.min(255, data[i + c] + n * 255 * CANVAS_AMPLITUDE));
-    }
-  }
-}
-
-CanvasRenderingContext2D.prototype.getImageData = disguise(function (sx, sy, sw, sh) {
-  const imgData = origGetImageData.call(this, sx, sy, sw, sh);
-  noisify(imgData.data, imgData.width, imgData.height);
-  return imgData;
-}, 'getImageData');
-
-// toDataURL / toBlob: draw the noised pixels into a detached scratch canvas
-// and serialize THAT, so the real drawing surface is never modified and two
-// consecutive reads return identical bytes (fingerprinters check exactly this).
-const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-const origToBlob = HTMLCanvasElement.prototype.toBlob;
-const scratchCanvases = new WeakMap();
-function noisedCopy(canvas) {
-  if (!canvas.width || !canvas.height) return canvas;
-  let ctx = null;
-  try { ctx = canvas.getContext('2d'); } catch {}
-  if (!ctx) return canvas;
-  let scratch = scratchCanvases.get(canvas);
-  if (!scratch || scratch.width !== canvas.width || scratch.height !== canvas.height) {
-    scratch = document.createElement('canvas');
-    scratch.width = canvas.width;
-    scratch.height = canvas.height;
-    scratchCanvases.set(canvas, scratch);
-  }
-  const sctx = scratch.getContext('2d');
-  const img = origGetImageData.call(ctx, 0, 0, canvas.width, canvas.height);
-  noisify(img.data, img.width, img.height);
-  sctx.putImageData(img, 0, 0);
-  return scratch;
-}
-HTMLCanvasElement.prototype.toDataURL = disguise(function (...args) {
-  return origToDataURL.call(noisedCopy(this), ...args);
-}, 'toDataURL');
-HTMLCanvasElement.prototype.toBlob = disguise(function (cb, ...args) {
-  return origToBlob.call(noisedCopy(this), cb, ...args);
-}, 'toBlob');
-// OffscreenCanvas: pages increasingly use it to sidestep the DOM patch. Same
-// detached-scratch strategy as toDataURL — the real surface is never written
-// to, so repeated reads stay byte-identical (writing the noised pixels back
-// would stack noise on noise and fail the double-read check).
-if (typeof OffscreenCanvas !== 'undefined') {
-  const origOCConvert = OffscreenCanvas.prototype.convertToBlob;
-  const origOCTransfer = OffscreenCanvas.prototype.transferToImageBitmap;
-  const origOCGetImageData = OffscreenCanvasRenderingContext2D.prototype.getImageData;
-  if (origOCGetImageData) {
-    OffscreenCanvasRenderingContext2D.prototype.getImageData = disguise(function (...args) {
-      const imgData = origOCGetImageData.call(this, ...args);
-      noisify(imgData.data, imgData.width, imgData.height);
-      return imgData;
-    }, 'getImageData');
-    // A fresh scratch each time: transferToImageBitmap detaches whatever it
-    // transfers, so a cached scratch would be dead after the first call.
-    const noisedOffscreenCopy = (canvas) => {
-      if (!canvas.width || !canvas.height) return canvas;
-      let ctx = null;
-      try { ctx = canvas.getContext('2d'); } catch {}
-      if (!ctx) return canvas;
-      const scratch = new OffscreenCanvas(canvas.width, canvas.height);
-      const sctx = scratch.getContext('2d');
-      const img = origOCGetImageData.call(ctx, 0, 0, canvas.width, canvas.height);
-      noisify(img.data, img.width, img.height);
-      sctx.putImageData(img, 0, 0);
-      return scratch;
-    };
-    OffscreenCanvas.prototype.convertToBlob = disguise(function (...args) {
-      return origOCConvert.call(noisedOffscreenCopy(this), ...args);
-    }, 'convertToBlob');
-    OffscreenCanvas.prototype.transferToImageBitmap = disguise(function (...args) {
-      return origOCTransfer.call(noisedOffscreenCopy(this), ...args);
-    }, 'transferToImageBitmap');
-  }
-}
-
-// ---------------------------------------------------------------------------
-// WebGL — fake vendor/renderer + tiny renderer-level noise on readback.
-// ---------------------------------------------------------------------------
-const wrapGL = (proto) => {
-  const origGetParam = proto.getParameter;
-  proto.getParameter = disguise(function (param) {
-    // UNMASKED_VENDOR_WEBGL / UNMASKED_RENDERER_WEBGL — the extension
-    // constants; reported directly since Chromium always enables the ext.
-    if (param === 0x9245) return identity.gpu.vendor;
-    if (param === 0x9246) return identity.gpu.renderer;
-    return origGetParam.call(this, param);
-  }, 'getParameter');
-};
-try { wrapGL(WebGLRenderingContext.prototype); } catch {}
-try { wrapGL(WebGL2RenderingContext.prototype); } catch {}
-
-// WebGL readback noise: readPixels output perturbed deterministically.
-try {
-  const protos = [];
-  if (typeof WebGLRenderingContext !== 'undefined') protos.push(WebGLRenderingContext.prototype);
-  if (typeof WebGL2RenderingContext !== 'undefined') protos.push(WebGL2RenderingContext.prototype);
-  for (const proto of protos) {
-    const origReadPixels = proto.readPixels;
-    proto.readPixels = disguise(function (x, y, w, h, format, type, pixels) {
-      origReadPixels.call(this, x, y, w, h, format, type, pixels);
-      if (pixels && (pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray)) {
-        const isRGBA = format === 0x1908;
-        if (isRGBA) {
-          for (let i = 0; i < pixels.length; i += 4) {
-            for (let c = 0; c < 3; c++) {
-              const n = hashNoise(x + ((i / 4) % w), y + (i / 4 / w | 0), c, identity.noise.webgl);
-              pixels[i + c] = Math.max(0, Math.min(255, Math.round(pixels[i + c] + n * 255 * 0.004)));
-            }
-          }
-        }
-      }
-    }, 'readPixels');
-  }
-} catch {}
-
-// ---------------------------------------------------------------------------
 // WebRTC — when the tab has its own proxy, present the proxy's exit IP
 // (identity.webrtcIp, fetched by main through the proxied session) as the
 // public srflx candidate, so WebRTC agrees with the tab's HTTP IP. Chromium
-// never routes STUN/UDP through a proxy, so the real gathering (already
-// relay-only thanks to the app-wide policy) is swallowed and the page instead
-// receives a small, deterministic, plausible candidate set.
+// never routes STUN/UDP through a proxy, so the real gathering (already kept
+// off UDP by protect.js) is swallowed and the page instead receives a small,
+// deterministic, plausible candidate set.
 // ---------------------------------------------------------------------------
 (() => {
   const RealPC = window.RTCPeerConnection;
@@ -611,129 +609,28 @@ try {
 })();
 
 // ---------------------------------------------------------------------------
-// Audio — OfflineAudioContext output perturbed by a seeded constant.
-// The same channel always returns the same Float32Array, so keying the
-// WeakSet on that array noises each channel exactly once, and the noise
-// itself is keyed by the channel index.
+// Audio — samples read back are perturbed by a seeded constant. The same channel
+// always returns the same Float32Array, so keying the WeakSet on that array noises
+// each channel exactly once, and the noise itself is keyed by the channel index.
 // ---------------------------------------------------------------------------
-try {
-  if (typeof OfflineAudioContext !== 'undefined') {
-    const origGetChannelData = AudioBuffer.prototype.getChannelData;
-    const noisedArrays = new WeakSet();
-    AudioBuffer.prototype.getChannelData = disguise(function (channel) {
-      const data = origGetChannelData.call(this, channel);
-      if (!noisedArrays.has(data)) {
-        noisedArrays.add(data);
-        const key = identity.noise.audio;
-        for (let i = 0; i < data.length; i++) {
-          const n = hashNoise(i, channel, 0, key);
-          data[i] = data[i] + n * 1e-7 * (data[i] + 1e-7);
-        }
+if (typeof AudioBuffer !== 'undefined') {
+  const { getChannelData, copyFromChannel } = AudioBuffer.prototype;
+  const noisedArrays = new WeakSet();
+  const noised = (buffer, channel) => {
+    const data = getChannelData.call(buffer, channel);
+    if (!noisedArrays.has(data)) {
+      noisedArrays.add(data);
+      for (let i = 0; i < data.length; i++) {
+        data[i] += hashNoise(i, channel, 0, identity.noise.audio) * 1e-7 * (data[i] + 1e-7);
       }
-      return data;
-    }, 'getChannelData');
-  }
-} catch {}
-
-// ---------------------------------------------------------------------------
-// Fonts — local font enumeration and canvas text metrics report only the
-// Windows base font set. Sites enumerating via document.fonts.check or
-// canvas measureText will see a consistent, common font inventory.
-// ---------------------------------------------------------------------------
-function isAllowedFont(name) {
-  return identity.fonts.some((f) => f.toLowerCase() === name);
-}
-const FONT_FALLBACK = identity.fontFallback;
-const GENERIC_FONT =
-  /^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace|inherit|initial|unset)$/i;
-
-// document.fonts.check — answer from the claim, not the host: a claimed-macOS
-// tab must say "Helvetica: yes" even on a Windows machine, and a font outside
-// the claimed OS's base set must say "no" even when it really is installed
-// (leaking real local installs is the whole point of the probe). A family the
-// page itself registered as a webfont gets the real load-state answer.
-if (window.document && document.fonts && document.fonts.check) {
-  const origCheck = document.fonts.check.bind(document.fonts);
-  document.fonts.check = disguise(function (font, text) {
-    // Parse the family list out of the CSS font string.
-    const m = String(font).match(/^(?:[^/("']+(?:\([^)]*\))?[^/("']*)?(?:\d+(?:\.\d+)?[a-z%]+\s*)*(?:\/\s*\d+(?:\.\d+)?[a-z%]*\s*)?(.*)$/i);
-    const families = (m && m[1] || '').split(',');
-    const registered = new Set();
-    try {
-      for (const f of document.fonts) if (f && f.family) registered.add(f.family.trim().toLowerCase());
-    } catch {}
-    let webfont = false;
-    for (const raw of families) {
-      const name = raw.trim().replace(/^["']|["']$/g, '').toLowerCase();
-      if (!name || GENERIC_FONT.test(name)) continue;
-      if (isAllowedFont(name)) continue;
-      if (registered.has(name)) {
-        webfont = true;
-        continue;
-      }
-      return false;
     }
-    return webfont ? origCheck(font, text) : true;
-  }, 'check');
-}
-
-// measureText: for non-whitelisted families, metrics of the fallback font.
-const origMeasureText = CanvasRenderingContext2D.prototype.measureText;
-CanvasRenderingContext2D.prototype.measureText = disguise(function (text) {
-  const origFont = this.font;
-  if (typeof origFont === 'string' && origFont) {
-    const sanitized = sanitizeFont(origFont);
-    if (sanitized !== origFont) this.font = sanitized;
-    try {
-      return origMeasureText.call(this, text);
-    } finally {
-      this.font = origFont;
-    }
-  }
-  return origMeasureText.call(this, text);
-}, 'measureText');
-function sanitizeFont(font) {
-  // The CSS font shorthand puts families last, comma-separated. Replace any
-  // family not in the whitelist with the fallback so metrics leak nothing
-  // about installed fonts.
-  const idx = font.lastIndexOf(',');
-  if (idx === -1) {
-    // Single family, e.g. "12px Foo" — check the token after the size.
-    const m = font.match(/^(.*?\d+(?:\.\d+)?(?:px|pt|em|rem|%|ex|ch|vw|vh)\s+)(.+)$/);
-    if (!m) return font;
-    const name = m[2].trim().replace(/^["']|["']$/g, '');
-    if (!name || GENERIC_FONT.test(name) || isAllowedFont(name.toLowerCase())) return font;
-    return m[1] + `"${FONT_FALLBACK}", ` + name.replace(/["']/g, '');
-  }
-  const families = font.slice(idx + 1).trim();
-  if (!families) return font;
-  const replaced = families.split(/\s*,\s*/).map((f) => {
-    const name = f.replace(/^["']|["']$/g, '').trim();
-    if (!name) return f;
-    if (GENERIC_FONT.test(name)) return f;
-    if (isAllowedFont(name.toLowerCase())) return f;
-    return `"${FONT_FALLBACK}"`;
-  }).join(', ');
-  return font.slice(0, idx + 1) + ' ' + replaced;
-}
-
-// queryLocalFonts requires the "local-fonts" permission, which our permission
-// handler denies by default — enumeration through it returns an empty list.
-
-// ---------------------------------------------------------------------------
-// Canvas font drawing: patch `ctx.font` setter so drawings using
-// non-whitelisted fonts silently use the fallback — keeps pixels consistent
-// with the metrics lie above.
-// ---------------------------------------------------------------------------
-const fontDesc = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'font');
-if (fontDesc && fontDesc.set) {
-  const origSet = fontDesc.set;
-  const origGet = fontDesc.get;
-  Object.defineProperty(CanvasRenderingContext2D.prototype, 'font', {
-    get: origGet,
-    set: disguise(function (v) {
-      origSet.call(this, typeof v === 'string' ? sanitizeFont(v) : v);
-    }, 'font', 'set'),
-    configurable: true,
-  });
+    return data;
+  };
+  AudioBuffer.prototype.getChannelData = disguise(function (channel) {
+    return noised(this, channel);
+  }, 'getChannelData');
+  AudioBuffer.prototype.copyFromChannel = disguise(function (target, channel, ...rest) {
+    noised(this, channel);
+    return copyFromChannel.call(this, target, channel, ...rest);
+  }, 'copyFromChannel');
 }

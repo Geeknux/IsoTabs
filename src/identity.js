@@ -16,23 +16,23 @@ const RAMS = [8, 8, 8, 8, 4, 4, 2];
 
 // Time zones in rough order of visitor volume, paired with locale. Any OS.
 const ZONES = [
-  { tz: 'Europe/Berlin', locale: 'de-DE', lang: 'de', offset: -60 },
-  { tz: 'Europe/London', locale: 'en-GB', lang: 'en-GB', offset: 0 },
-  { tz: 'America/New_York', locale: 'en-US', lang: 'en-US', offset: 300 },
-  { tz: 'America/Chicago', locale: 'en-US', lang: 'en-US', offset: 360 },
-  { tz: 'America/Los_Angeles', locale: 'en-US', lang: 'en-US', offset: 480 },
-  { tz: 'Asia/Tehran', locale: 'fa-IR', lang: 'fa', offset: -210 },
-  { tz: 'Europe/Paris', locale: 'fr-FR', lang: 'fr', offset: -60 },
-  { tz: 'Asia/Tokyo', locale: 'ja-JP', lang: 'ja', offset: -540 },
-  { tz: 'Europe/Moscow', locale: 'ru-RU', lang: 'ru', offset: -180 },
-  { tz: 'Asia/Dubai', locale: 'en-AE', lang: 'en', offset: -240 },
-  { tz: 'Asia/Singapore', locale: 'en-SG', lang: 'en', offset: -480 },
-  { tz: 'Australia/Sydney', locale: 'en-AU', lang: 'en', offset: -600 },
-  { tz: 'America/Sao_Paulo', locale: 'pt-BR', lang: 'pt', offset: 180 },
-  { tz: 'Asia/Seoul', locale: 'ko-KR', lang: 'ko', offset: -540 },
-  { tz: 'Europe/Istanbul', locale: 'tr-TR', lang: 'tr', offset: -180 },
-  { tz: 'Europe/Amsterdam', locale: 'nl-NL', lang: 'nl', offset: -60 },
-  { tz: 'Europe/Stockholm', locale: 'sv-SE', lang: 'sv', offset: -60 },
+  { tz: 'Europe/Berlin', locale: 'de-DE', lang: 'de' },
+  { tz: 'Europe/London', locale: 'en-GB', lang: 'en-GB' },
+  { tz: 'America/New_York', locale: 'en-US', lang: 'en-US' },
+  { tz: 'America/Chicago', locale: 'en-US', lang: 'en-US' },
+  { tz: 'America/Los_Angeles', locale: 'en-US', lang: 'en-US' },
+  { tz: 'Asia/Tehran', locale: 'fa-IR', lang: 'fa' },
+  { tz: 'Europe/Paris', locale: 'fr-FR', lang: 'fr' },
+  { tz: 'Asia/Tokyo', locale: 'ja-JP', lang: 'ja' },
+  { tz: 'Europe/Moscow', locale: 'ru-RU', lang: 'ru' },
+  { tz: 'Asia/Dubai', locale: 'en-AE', lang: 'en' },
+  { tz: 'Asia/Singapore', locale: 'en-SG', lang: 'en' },
+  { tz: 'Australia/Sydney', locale: 'en-AU', lang: 'en' },
+  { tz: 'America/Sao_Paulo', locale: 'pt-BR', lang: 'pt' },
+  { tz: 'Asia/Seoul', locale: 'ko-KR', lang: 'ko' },
+  { tz: 'Europe/Istanbul', locale: 'tr-TR', lang: 'tr' },
+  { tz: 'Europe/Amsterdam', locale: 'nl-NL', lang: 'nl' },
+  { tz: 'Europe/Stockholm', locale: 'sv-SE', lang: 'sv' },
 ];
 
 // Fonts every Windows 10/11 box has.
@@ -85,7 +85,6 @@ const OSES = [
     chPlatform: '"Windows"', uadPlatform: 'Windows', navPlatform: 'Win32',
     platformVersions: ['10.0.0', '15.0.0'], // Win10 vs Win11 (22H2+ reports 15)
     architectures: [['x86', '64']],
-    fontFallback: 'Arial',
     screens: [
       { w: 1920, h: 1080, dpr: 1 }, { w: 1920, h: 1080, dpr: 1 },
       { w: 1920, h: 1080, dpr: 1 }, { w: 1536, h: 864, dpr: 1.25 },
@@ -111,7 +110,6 @@ const OSES = [
     // the real release (15 = Sequoia line, 26 = Tahoe line).
     platformVersions: ['14.7.2', '15.3.2', '26.1.0'],
     architectures: [['arm', '64'], ['arm', '64'], ['arm', '64'], ['x86', '64']],
-    fontFallback: 'Helvetica',
     screens: [
       { w: 1440, h: 900, dpr: 2 }, { w: 1440, h: 900, dpr: 2 },
       { w: 1512, h: 982, dpr: 2 }, { w: 1728, h: 1117, dpr: 2 },
@@ -133,7 +131,6 @@ const OSES = [
     chPlatform: '"Linux"', uadPlatform: 'Linux', navPlatform: 'Linux x86_64',
     platformVersions: [''], // Chrome reports an empty platformVersion on Linux
     architectures: [['x86', '64']],
-    fontFallback: 'Liberation Sans',
     screens: [
       { w: 1920, h: 1080, dpr: 1 }, { w: 1920, h: 1080, dpr: 1 },
       { w: 2560, h: 1440, dpr: 1 }, { w: 3840, h: 2160, dpr: 2 },
@@ -162,6 +159,23 @@ function prng(seed) {
   };
 }
 
+// The Client Hints brand list: Chrome derives the made-up "grease" brand and the order of
+// the three entries from its major version, so both must match the version we claim.
+function brandList(major, versionOf) {
+  const n = Number(major);
+  const chars = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
+  const entry = (brand, version) => ({ brand, version: versionOf(version) });
+  const entries = [
+    entry(`Not${chars[n % 11]}A${chars[(n + 1) % 11]}Brand`, ['8', '99', '24'][n % 3]),
+    entry('Chromium', major),
+    entry('Google Chrome', major),
+  ];
+  const order = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]][n % 6];
+  const list = [];
+  entries.forEach((e, i) => (list[order[i]] = e));
+  return list;
+}
+
 /** Generate the persistent fake identity for one tab. */
 function createIdentity() {
   const seed = crypto.randomBytes(4).readUInt32BE(0);
@@ -182,7 +196,9 @@ function identityFromSeed(seed) {
   const screen = pick(os.screens);
   const zone = pick(ZONES);
   const gpu = pick(os.gpus);
-  const [architecture, bitness] = pick(os.architectures);
+  const [, bitness] = pick(os.architectures);
+  // An Intel GPU means an Intel Mac; everything else Apple sells is ARM.
+  const architecture = os.id === 'macos' && gpu.vendor.includes('Apple') ? 'arm' : 'x86';
 
   // Extra languages some users have, e.g. ['en-US','en','de'] for a German box.
   const languages = [zone.locale];
@@ -190,21 +206,16 @@ function identityFromSeed(seed) {
   else if (rand() < 0.2) languages.push('en');
 
   const major = chrome.split('.')[0];
-  const ua = os.ua(chrome);
-
-  // User-Agent Client Hints: low-entropy values pages read synchronously.
-  // Full versions for the current Chrome line; brands kept consistent with UA.
-  const brands = [
-    { brand: 'Chromium', version: major },
-    { brand: 'Google Chrome', version: major },
-    { brand: 'Not?A_Brand', version: '24' },
-  ];
+  // Chrome freezes everything after the major version in the user agent string; the full
+  // version is only available through Client Hints.
+  const ua = os.ua(`${major}.0.0.0`);
 
   return {
     seed,
     os: os.id,
     ua,
-    brands,
+    brands: brandList(major, (v) => v),
+    fullVersionList: brandList(major, (v) => (v === major ? chrome : `${v}.0.0.0`)),
     platform: os.navPlatform,
     uadPlatform: os.uadPlatform,
     chPlatform: os.chPlatform, // sec-ch-ua-platform header value, with quotes
@@ -215,13 +226,11 @@ function identityFromSeed(seed) {
     languages,
     locale: zone.locale,
     timezone: zone.tz,
-    timezoneOffset: zone.offset, // minutes to ADD to local time to get UTC (as JS defines it)
     hardwareConcurrency: pick(CPUS),
     deviceMemory: pick(RAMS),
     screen,
     gpu,
     fonts: os.fonts,
-    fontFallback: os.fontFallback,
     // Per-tab canvas/audio noise keys, also seed-derived and stable.
     noise: {
       canvas: seed,

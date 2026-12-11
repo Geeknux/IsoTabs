@@ -20,6 +20,8 @@ npm install
 npm start
 ```
 
+`npm test` runs the real app for about a minute and checks what websites can see of a tab's fake identity.
+
 ## Build a standalone exe
 
 ```bash
@@ -85,10 +87,12 @@ Shortcuts use physical keys, so they also work with a Persian keyboard layout.
 - Every tab also presents its own **stable, fake fingerprint** derived from a per-tab seed: operating
   system (Windows, macOS or Linux, picked by market share), user agent, client hints, screen size &
   pixel ratio, GPU string, canvas/audio noise, timezone, fonts… Tabs look like different machines, and a
-  tab looks the same after a restart. Patched APIs report `[native code]` like real Chrome.
+  tab looks the same after a restart. Patched APIs report `[native code]` like real Chrome. Sites also appear
+  in the language the tab claims. One known gap: a page that measures ordinary text can still work out which
+  fonts are installed.
 - Right-click → **Proxy…** routes one tab's traffic through its own proxy (e.g. `socks5://127.0.0.1:1080`),
   so tabs can have different IP addresses too; a small badge marks proxied tabs.
-- **WebRTC never leaks your real IP** (`disable_non_proxied_udp`): a proxied tab even *presents* the
+- **WebRTC does not leak your real IP** (`disable_non_proxied_udp`): a proxied tab even *presents* the
   proxy's public IP as its WebRTC address (fetched through the proxy itself), so IP-leak tests see one
   consistent IP; without a proxy, WebRTC reveals nothing. Device enumeration shows a generic fake list.
   Direct P2P calls need a TURN server — the same trade-off VPN browsers make.
